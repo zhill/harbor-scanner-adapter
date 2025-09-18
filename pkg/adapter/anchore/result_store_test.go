@@ -413,3 +413,280 @@ func TestMemoryResultStore_GetResult(t *testing.T) {
 		})
 	}
 }
+
+// Test RequestAnalysisStatus with 404 error from GetImage
+func TestMemoryResultStore_RequestAnalysisStatus_404Error(t *testing.T) {
+	resultStore = &MemoryResultStore{Results: make(map[string]VulnerabilityResult, 1000)}
+	resultChannel = make(chan VulnerabilityResult, 10) // Buffered channel for testing
+
+	tests := []struct {
+		name                  string
+		initialResult         VulnerabilityResult
+		buildFnError          error
+		expectedImmediate     VulnerabilityResult
+		expectedChannelResult VulnerabilityResult
+		expectChannelResult   bool
+	}{
+		{
+			name: "404 error from GetImage marks scan as failed",
+			initialResult: VulnerabilityResult{
+				ScanID:           "test404",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+			},
+			buildFnError: fmt.Errorf("not found"), // This is what GetImage returns on 404
+			expectedImmediate: VulnerabilityResult{
+				ScanID:           "test404",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+				Error:            fmt.Errorf("image analysis not ready"),
+			},
+			expectedChannelResult: VulnerabilityResult{
+				ScanID:                "test404",
+				ScanCreated:           true,
+				AnalysisComplete:      false,
+				ReportBuildInProgress: false,
+				IsComplete:            true, // Should be marked as complete (failed) on 404
+				Result:                nil,
+				Error:                 fmt.Errorf("not found"),
+			},
+			expectChannelResult: true,
+		},
+		{
+			name: "generic error from GetImage marks scan as failed",
+			initialResult: VulnerabilityResult{
+				ScanID:           "testGenericError",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+			},
+			buildFnError: fmt.Errorf("internal server error"),
+			expectedImmediate: VulnerabilityResult{
+				ScanID:           "testGenericError",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+				Error:            fmt.Errorf("image analysis not ready"),
+			},
+			expectedChannelResult: VulnerabilityResult{
+				ScanID:                "testGenericError",
+				ScanCreated:           true,
+				AnalysisComplete:      false,
+				ReportBuildInProgress: false,
+				IsComplete:            true, // Should be marked as complete (failed) on any error
+				Result:                nil,
+				Error:                 fmt.Errorf("internal server error"),
+			},
+			expectChannelResult: true,
+		},
+		{
+			name: "successful analysis check",
+			initialResult: VulnerabilityResult{
+				ScanID:           "testSuccess",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+			},
+			buildFnError: nil,
+			expectedImmediate: VulnerabilityResult{
+				ScanID:           "testSuccess",
+				ScanCreated:      true,
+				AnalysisComplete: false,
+				Error:            fmt.Errorf("image analysis not ready"),
+			},
+			expectedChannelResult: VulnerabilityResult{
+				ScanID:                "testSuccess",
+				ScanCreated:           true,
+				AnalysisComplete:      true, // buildFn returns true for analysis complete
+				ReportBuildInProgress: false,
+				IsComplete:            false, // Should not be marked complete on success
+				Result:                nil,
+				Error:                 nil,
+			},
+			expectChannelResult: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Clear the result store
+			store := &MemoryResultStore{Results: make(map[string]VulnerabilityResult)}
+
+			// Add initial result
+			store.Results[tt.initialResult.ScanID] = tt.initialResult
+
+			// Create build function that simulates GetImage behavior
+			buildFn := func() (bool, error) {
+				if tt.buildFnError != nil {
+					return false, tt.buildFnError
+				}
+				return true, nil // Analysis complete
+			}
+
+			// Call RequestAnalysisStatus
+			result := store.RequestAnalysisStatus(tt.initialResult.ScanID, buildFn)
+
+			// Verify immediate response
+			assert.Equal(t, tt.expectedImmediate.ScanID, result.ScanID)
+			assert.Equal(t, tt.expectedImmediate.ScanCreated, result.ScanCreated)
+			assert.Equal(t, tt.expectedImmediate.AnalysisComplete, result.AnalysisComplete)
+			if tt.expectedImmediate.Error != nil {
+				assert.Error(t, result.Error)
+				assert.Contains(t, result.Error.Error(), "image analysis not ready")
+			}
+
+			// Wait for channel result if expected
+			if tt.expectChannelResult {
+				select {
+				case channelResult := <-resultChannel:
+					assert.Equal(t, tt.expectedChannelResult.ScanID, channelResult.ScanID)
+					assert.Equal(t, tt.expectedChannelResult.ScanCreated, channelResult.ScanCreated)
+					assert.Equal(t, tt.expectedChannelResult.AnalysisComplete, channelResult.AnalysisComplete)
+					assert.Equal(t, tt.expectedChannelResult.ReportBuildInProgress, channelResult.ReportBuildInProgress)
+					assert.Equal(t, tt.expectedChannelResult.IsComplete, channelResult.IsComplete)
+					assert.Equal(t, tt.expectedChannelResult.Result, channelResult.Result)
+
+					if tt.expectedChannelResult.Error != nil {
+						assert.Error(t, channelResult.Error)
+						assert.Equal(t, tt.expectedChannelResult.Error.Error(), channelResult.Error.Error())
+					} else {
+						assert.NoError(t, channelResult.Error)
+					}
+				case <-time.After(1 * time.Second):
+					t.Fatal("Expected result on channel but got timeout")
+				}
+			}
+		})
+	}
+}
+
+// Test RequestCreateScan with 404 error
+func TestMemoryResultStore_RequestCreateScan_404Error(t *testing.T) {
+	tests := []struct {
+		name                  string
+		scanID                string
+		buildFnError          error
+		expectedChannelResult VulnerabilityResult
+	}{
+		{
+			name:         "404 error during scan creation marks as failed",
+			scanID:       "test404Create",
+			buildFnError: fmt.Errorf("not found"),
+			expectedChannelResult: VulnerabilityResult{
+				ScanID:                "test404Create",
+				ScanCreated:           false,
+				AnalysisComplete:      false,
+				ReportBuildInProgress: false,
+				IsComplete:            true, // Should be marked complete (failed) on error
+				Result:                nil,
+				Error:                 fmt.Errorf("not found"),
+			},
+		},
+		{
+			name:         "successful scan creation",
+			scanID:       "testSuccessCreate",
+			buildFnError: nil,
+			expectedChannelResult: VulnerabilityResult{
+				ScanID:                "testSuccessCreate",
+				ScanCreated:           true, // Should be marked as created on success
+				AnalysisComplete:      false,
+				ReportBuildInProgress: false,
+				IsComplete:            false,
+				Result:                nil,
+				Error:                 nil,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Create a fresh result channel and store for each test
+			testResultChannel := make(chan VulnerabilityResult, 10)
+			store := &MemoryResultStore{Results: make(map[string]VulnerabilityResult)}
+
+			// Temporarily replace the global channel for this test
+			originalChannel := resultChannel
+			resultChannel = testResultChannel
+			defer func() { resultChannel = originalChannel }()
+
+			// Start the result retriever to process channel results
+			go store.resultRetriever()
+
+			// Create build function that simulates image creation behavior
+			buildFn := func() (bool, error) {
+				if tt.buildFnError != nil {
+					return false, tt.buildFnError
+				}
+				return true, nil // Image added successfully
+			}
+
+			// Call RequestCreateScan
+			result := store.RequestCreateScan(tt.scanID, buildFn)
+
+			// Since this is a new scan, the initial return should be empty
+			assert.Equal(t, VulnerabilityResult{}, result)
+
+			// Wait for channel result from async operation
+			var channelResult VulnerabilityResult
+			select {
+			case channelResult = <-testResultChannel:
+				assert.Equal(t, tt.expectedChannelResult.ScanID, channelResult.ScanID)
+				assert.Equal(t, tt.expectedChannelResult.ScanCreated, channelResult.ScanCreated)
+				assert.Equal(t, tt.expectedChannelResult.AnalysisComplete, channelResult.AnalysisComplete)
+				assert.Equal(t, tt.expectedChannelResult.ReportBuildInProgress, channelResult.ReportBuildInProgress)
+				assert.Equal(t, tt.expectedChannelResult.IsComplete, channelResult.IsComplete)
+				assert.Equal(t, tt.expectedChannelResult.Result, channelResult.Result)
+
+				if tt.expectedChannelResult.Error != nil {
+					assert.Error(t, channelResult.Error)
+					assert.Equal(t, tt.expectedChannelResult.Error.Error(), channelResult.Error.Error())
+				} else {
+					assert.NoError(t, channelResult.Error)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatal("Expected result on channel but got timeout")
+			}
+
+			// Give enough time for the result retriever to process the channel result
+			time.Sleep(50 * time.Millisecond)
+
+			// Verify the final result was stored in the store and matches the channel result
+			finalResult, exists := store.GetResult(tt.scanID)
+			assert.True(t, exists)
+			assert.Equal(t, channelResult.IsComplete, finalResult.IsComplete)
+			assert.Equal(t, channelResult.ScanCreated, finalResult.ScanCreated)
+
+			if channelResult.Error != nil {
+				assert.Error(t, finalResult.Error)
+				assert.Equal(t, channelResult.Error.Error(), finalResult.Error.Error())
+			} else {
+				assert.NoError(t, finalResult.Error)
+			}
+		})
+	}
+}
+
+// Test that 404 errors propagate correctly through HasResult
+func TestMemoryResultStore_HasResult_After404Error(t *testing.T) {
+	store := &MemoryResultStore{Results: make(map[string]VulnerabilityResult)}
+
+	// Add a result that failed due to 404
+	failedResult := VulnerabilityResult{
+		ScanID:     "test404HasResult",
+		IsComplete: true, // Marked complete due to failure
+		Error:      fmt.Errorf("not found"),
+	}
+	store.Results["test404HasResult"] = failedResult
+
+	// HasResult should return true for failed scans (they are "complete")
+	hasResult := store.HasResult("test404HasResult")
+	assert.True(t, hasResult, "HasResult should return true for failed scans marked as complete")
+
+	// PopResult should return the failed result
+	result, exists := store.PopResult("test404HasResult")
+	assert.True(t, exists)
+	assert.True(t, result.IsComplete)
+	assert.Error(t, result.Error)
+	assert.Contains(t, result.Error.Error(), "not found")
+
+	// After popping a complete result, it should be removed from store
+	_, exists = store.GetResult("test404HasResult")
+	assert.False(t, exists, "Failed result should be removed after PopResult")
+}
